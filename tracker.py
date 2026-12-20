@@ -16,6 +16,22 @@ REQUIRED_COLUMNS = [
 ]
 
 
+def _normalize_columns(df):
+    """Strip BOM, strip whitespace, case-insensitive match to canonical names."""
+    df = df.copy()
+    df.columns = [str(c).lstrip("\ufeff").strip() for c in df.columns]
+
+    lower_to_canonical = {c.lower(): c for c in REQUIRED_COLUMNS}
+    rename_map = {
+        col: lower_to_canonical[col.lower()]
+        for col in df.columns
+        if col.lower() in lower_to_canonical and col != lower_to_canonical[col.lower()]
+    }
+    if rename_map:
+        df = df.rename(columns=rename_map)
+    return df
+
+
 def validate_columns(df):
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
     if missing:
@@ -39,41 +55,102 @@ def get_rate(timeout=5):
     except (requests.RequestException, KeyError, ValueError) as e:
         raise RuntimeError("Could not fetch the USD to IDR rate") from e
 
+
 def compute_totals(df):
-    gross = df[df['Transaction type'].isin(['Fixed-price', 'Bonus'])]['Amount $'].sum()
+    gross = df[df['Transaction type'].isin(EARNING_TYPES)]['Amount $'].sum()
     fees = df[df['Transaction type'] == 'Service Fee']['Amount $'].sum()
     connects = df[df['Transaction type'] == 'Connects']['Amount $'].sum()
     net = gross + fees + connects
     return {'gross': gross, 'fees': fees, 'connects': connects, 'net': net}
 
+
 def get_current_balance(df):
     latest = df.sort_values('Date', ascending=False, kind='stable').iloc[0]
     return latest['Current balance $']
 
+
 def top_clients(df, n=5):
-    earnings = df[df['Transaction type'].isin(['Fixed-price', 'Bonus'])]
+    earnings = df[df['Transaction type'].isin(EARNING_TYPES)]
     clients = earnings.groupby('Client team')['Amount $'].sum()
     clients = clients.sort_values(ascending=False).head(n)
     return clients
 
-    spent = result['Connects Spent'].where(result['Connects Spent'] > 0)
-    result['ROI'] = (result['Earned'] / spent).round(2)  # NaN if nothing spent
+def compute_roi_by_month(df):
+    """Per-month connects spend, earnings, net, and earned-per-dollar-spent ROI."""
+    connects_by_month = (
+        df[df['Transaction type'] == 'Connects']
+        .groupby(df['Date'].dt.to_period('M'))['Amount $']
+        .sum()
+        .abs()
+    )
+    earnings_by_month = (
+        df[df['Transaction type'].isin(EARNING_TYPES)]
+        .groupby(df['Date'].dt.to_period('M'))['Amount $']
+        .sum()
+    )
+
     result = pd.DataFrame({
         'Connects Spent': connects_by_month,
         'Earned': earnings_by_month,
-    }).fillna(0)
+    }).fillna(0.0)
 
     result['Net'] = result['Earned'] - result['Connects Spent']
     result['ROI'] = result.apply(
-        lambda row: round(row['Earned'] / row['Connects Spent'], 2) if row['Connects Spent'] > 0 else 0,
-        axis=1
+        lambda row: round(row['Earned'] / row['Connects Spent'], 2)
+        if row['Connects Spent'] > 0
+        else float('nan'),
+        axis=1,
     )
-    return result
+    return result.sort_index()
+
+
+def count_connects(df):
+    """Total connects purchased (count of credits, from Description 2)."""
+    connects_rows = df[df['Transaction type'] == 'Connects']
+    total = (
+        connects_rows['Description 2']
+        .astype(str)
+        .str.extract(r'^(\d+)')[0]
+        .astype(float)
+        .sum()
+    )
+    return int(total)
+
+
+def compute_roi_by_month(df):
+    """Per-month connects spend, earnings, net, and earned-per-dollar-spent ROI."""
+    connects_by_month = (
+        df[df['Transaction type'] == 'Connects']
+        .groupby(df['Date'].dt.to_period('M'))['Amount $']
+        .sum()
+        .abs()
+    )
+    earnings_by_month = (
+        df[df['Transaction type'].isin(EARNING_TYPES)]
+        .groupby(df['Date'].dt.to_period('M'))['Amount $']
+        .sum()
+    )
+
+    result = pd.DataFrame({
+        'Connects Spent': connects_by_month,
+        'Earned': earnings_by_month,
+    }).fillna(0.0)
+
+    result['Net'] = result['Earned'] - result['Connects Spent']
+    result['ROI'] = result.apply(
+        lambda row: round(row['Earned'] / row['Connects Spent'], 2)
+        if row['Connects Spent'] > 0
+        else float('nan'),
+        axis=1,
+    )
+    return result.sort_index()
+
 
 def compute_tax_umkm(gross_idr):
     exempt = 500_000_000
     taxable = max(0, gross_idr - exempt)
     return taxable * 0.005
+
 
 def compute_tax_nppn(gross_idr, ptkp=54_000_000, nppn_ratio=0.5):
     net_income = gross_idr * nppn_ratio
@@ -98,6 +175,7 @@ def compute_tax_nppn(gross_idr, ptkp=54_000_000, nppn_ratio=0.5):
 
     return tax
 
+
 def compare_tax_schemes(gross_idr):
     umkm = compute_tax_umkm(gross_idr)
     nppn = compute_tax_nppn(gross_idr)
@@ -107,7 +185,9 @@ def compare_tax_schemes(gross_idr):
         'cheaper': 'umkm' if umkm <= nppn else 'nppn',
     }
 
+
 def save_summary(totals, rate, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write("Uanglancer Summary\n")
         f.write("=" * 30 + "\n\n")
@@ -134,7 +214,9 @@ def find_csvs(script_dir):
 
 
 def load_csv(path_or_buffer):
-    df = pd.read_csv(path_or_buffer)
+    """Load a transaction report CSV (path or file-like object)."""
+    df = pd.read_csv(path_or_buffer, encoding="utf-8-sig")
+    df = _normalize_columns(df)
     validate_columns(df)
     df['Date'] = pd.to_datetime(df['Date'])
     return df
@@ -145,12 +227,6 @@ def load_all(paths):
     df = pd.concat(frames, ignore_index=True)
     return df.drop_duplicates(subset=['Transaction ID', 'Transaction type', 'Ref ID'])
 
-def count_connects(df):
-    connects_rows = df[df['Transaction type'] == 'Connects']
-    # Description 2 looks like "10 Connects fee"
-    # Extract the number from the start
-    total = connects_rows['Description 2'].str.extract(r'^(\d+)')[0].astype(float).sum()
-    return int(total)
 
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -168,9 +244,6 @@ def main():
     except RuntimeError:
         rate = float(input("Couldn't fetch the live rate. Enter USD->IDR: "))
 
-    totals = compute_totals(df)
-    rate = get_rate()
-
     print(f"Gross:    ${totals['gross']:.2f}")
     print(f"Fees:     ${totals['fees']:.2f}")
     print(f"Connects: ${totals['connects']:.2f}")
@@ -186,7 +259,6 @@ def main():
 
     output_path = os.path.join(script_dir, "output", "summary.txt")
     save_summary(totals, rate, output_path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     print(f"\nSaved summary to {output_path}")
 
     non_payments = df[df['Transaction type'] != 'Payment']
