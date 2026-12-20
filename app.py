@@ -9,21 +9,19 @@ from tracker import (
     top_clients,
     count_connects,
     compute_roi_by_month,
+    load_csv,
+    unknown_types,
 )
-
-@st.cache_data(ttl=3600)
-def cached_rate():
-    return get_rate()
-
 from neonui import apply_theme, hide_streamlit_defaults
-apply_theme("midnight")
-hide_streamlit_defaults()
 
 st.set_page_config(
     page_title="Uanglancer",
     page_icon="💼",
     layout="wide",
 )
+
+apply_theme("midnight")
+hide_streamlit_defaults()
 
 st.markdown(
     """
@@ -36,6 +34,12 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+
+@st.cache_data(ttl=3600)
+def cached_rate():
+    return get_rate()
+
 
 st.title("Uanglancer")
 st.caption("Untuk freelancer Indonesia")
@@ -109,7 +113,10 @@ else:
     col1.metric("UMKM 0.5%", f"Rp {schemes['umkm']:,.0f}")
     col2.metric("NPPN", f"Rp {schemes['nppn']:,.0f}")
     col3.metric("Cheaper", schemes['cheaper'].upper())
-    st.caption("Estimate only, not tax advice. NPPN depends on your profession and PTKP on your status. Check with a konsultan pajak.")
+    st.caption(
+        "Estimate only, not tax advice. NPPN depends on your profession and "
+        "PTKP on your status. Check with a konsultan pajak."
+    )
 
     st.divider()
 
@@ -129,8 +136,9 @@ else:
     roi['Connects Spent'] = roi['Connects Spent'].apply(lambda x: f"${x:.2f}")
     roi['Earned'] = roi['Earned'].apply(lambda x: f"${x:.2f}")
     roi['Net'] = roi['Net'].apply(lambda x: f"${x:.2f}")
-    roi['ROI'] = roi['ROI'].apply(lambda x: f"{x:.2f}")
-    roi['ROI'] = roi['ROI'].apply(lambda x: "–" if pd.isna(x) else f"{x:.2f}")
+    roi['ROI'] = roi['ROI'].apply(
+        lambda x: "–" if pd.isna(x) else f"{float(x):.2f}"
+    )
     st.dataframe(roi, width='stretch', hide_index=True)
 
     st.divider()
@@ -138,10 +146,15 @@ else:
     # Monthly chart
     st.subheader("📊 Monthly Net")
     non_payments = df[df['Transaction type'] != 'Payment']
-    monthly = non_payments.groupby(non_payments['Date'].dt.to_period('M'))['Amount $'].sum()
+    monthly = non_payments.groupby(
+        non_payments['Date'].dt.to_period('M')
+    )['Amount $'].sum()
     monthly.index = monthly.index.astype(str)
     monthly.name = "Net (USD)"
     st.bar_chart(monthly, color="#4CAF50", height=300)
 
     st.divider()
-    st.caption("Built with Python + Streamlit · [GitHub](https://github.com/adam-json/uanglancer)")
+    st.caption(
+        "Built with Python + Streamlit · "
+        "[GitHub](https://github.com/adam-json/uanglancer)"
+    )
