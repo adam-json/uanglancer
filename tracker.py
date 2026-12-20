@@ -1,13 +1,43 @@
 import os
+import sys
 import glob
 import shutil
 import requests
 import pandas as pd
 
-def get_rate():
-    url = "https://open.er-api.com/v6/latest/USD"
-    response = requests.get(url)
-    return response.json()["rates"]["IDR"]
+RATE_URL = "https://open.er-api.com/v6/latest/USD"
+
+EARNING_TYPES = ['Fixed-price', 'Bonus']
+KNOWN_TYPES = EARNING_TYPES + ['Service Fee', 'Connects', 'Payment']
+
+REQUIRED_COLUMNS = [
+    'Date', 'Transaction type', 'Amount $',
+    'Current balance $', 'Client team', 'Description 2',
+]
+
+
+def validate_columns(df):
+    missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(
+            "This doesn't look like an Upwork transaction report. "
+            "Missing columns: " + ", ".join(missing)
+        )
+
+
+def unknown_types(df):
+    """Transaction types the app doesn't know how to count."""
+    return sorted(set(df['Transaction type'].dropna()) - set(KNOWN_TYPES))
+
+
+def get_rate(timeout=5):
+    """Live USD->IDR rate. Raises RuntimeError if it can't be fetched."""
+    try:
+        response = requests.get(RATE_URL, timeout=timeout)
+        response.raise_for_status()
+        return float(response.json()["rates"]["IDR"])
+    except (requests.RequestException, KeyError, ValueError) as e:
+        raise RuntimeError("Could not fetch the USD to IDR rate") from e
 
 def compute_totals(df):
     gross = df[df['Transaction type'].isin(['Fixed-price', 'Bonus'])]['Amount $'].sum()
@@ -17,9 +47,8 @@ def compute_totals(df):
     return {'gross': gross, 'fees': fees, 'connects': connects, 'net': net}
 
 def get_current_balance(df):
-    df_sorted = df.sort_values('Date')
-    last_row = df_sorted.iloc[-1]
-    return last_row['Current balance $']
+    latest = df.sort_values('Date', ascending=False, kind='stable').iloc[0]
+    return latest['Current balance $']
 
 def top_clients(df, n=5):
     earnings = df[df['Transaction type'].isin(['Fixed-price', 'Bonus'])]
@@ -27,16 +56,8 @@ def top_clients(df, n=5):
     clients = clients.sort_values(ascending=False).head(n)
     return clients
 
-def compute_roi_by_month(df):
-    connects_df = df[df['Transaction type'] == 'Connects'].copy()
-    earnings_df = df[df['Transaction type'].isin(['Fixed-price', 'Bonus'])].copy()
-
-    connects_df['Month'] = connects_df['Date'].dt.to_period('M')
-    earnings_df['Month'] = earnings_df['Date'].dt.to_period('M')
-
-    connects_by_month = connects_df.groupby('Month')['Amount $'].sum().abs()
-    earnings_by_month = earnings_df.groupby('Month')['Amount $'].sum()
-
+    spent = result['Connects Spent'].where(result['Connects Spent'] > 0)
+    result['ROI'] = (result['Earned'] / spent).round(2)  # NaN if nothing spent
     result = pd.DataFrame({
         'Connects Spent': connects_by_month,
         'Earned': earnings_by_month,
@@ -96,33 +117,33 @@ def save_summary(totals, rate, path):
         f.write(f"Net:      ${totals['net']:.2f}  (Rp {totals['net'] * rate:,.0f})\n")
 
 
-def find_csv(script_dir):
+def find_csvs(script_dir):
     downloads_dir = os.path.expanduser("~/Downloads")
     data_dir = os.path.join(script_dir, "data")
     os.makedirs(data_dir, exist_ok=True)
 
-    files = glob.glob(os.path.join(downloads_dir, "*transaction_report.csv"))
+    for src in glob.glob(os.path.join(downloads_dir, "*transaction_report.csv")):
+        dest = os.path.join(data_dir, os.path.basename(src))
+        if not os.path.exists(dest):
+            shutil.copy2(src, dest)
 
-    if files:
-        latest = max(files)
-        csv_path = os.path.join(data_dir, os.path.basename(latest))
-        if not os.path.exists(csv_path):
-            for old_file in glob.glob(os.path.join(data_dir, "*transaction_report.csv")):
-                os.remove(old_file)
-            shutil.move(latest, csv_path)
-    else:
-        existing = glob.glob(os.path.join(data_dir, "*transaction_report.csv"))
-        if not existing:
-            print("No report found anywhere. Export from Upwork first.")
-            exit()
-        csv_path = max(existing)
+    paths = sorted(glob.glob(os.path.join(data_dir, "*transaction_report.csv")))
+    if not paths:
+        sys.exit("No report found anywhere. Export from Upwork first.")
+    return paths
 
-    return csv_path
 
-def load_csv(path):
-    df = pd.read_csv(path)
+def load_csv(path_or_buffer):
+    df = pd.read_csv(path_or_buffer)
+    validate_columns(df)
     df['Date'] = pd.to_datetime(df['Date'])
     return df
+
+
+def load_all(paths):
+    frames = [load_csv(p) for p in paths]
+    df = pd.concat(frames, ignore_index=True)
+    return df.drop_duplicates(subset=['Transaction ID', 'Transaction type', 'Ref ID'])
 
 def count_connects(df):
     connects_rows = df[df['Transaction type'] == 'Connects']
@@ -134,9 +155,18 @@ def count_connects(df):
 def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
 
-    csv_path = find_csv(script_dir)
-    df = load_csv(csv_path)
+    df = load_all(find_csvs(script_dir))
     print(f"Loaded {len(df)} rows and {len(df.columns)} columns")
+
+    odd = unknown_types(df)
+    if odd:
+        print(f"WARNING: these transaction types are not counted: {', '.join(odd)}")
+
+    totals = compute_totals(df)
+    try:
+        rate = get_rate()
+    except RuntimeError:
+        rate = float(input("Couldn't fetch the live rate. Enter USD->IDR: "))
 
     totals = compute_totals(df)
     rate = get_rate()
@@ -156,6 +186,7 @@ def main():
 
     output_path = os.path.join(script_dir, "output", "summary.txt")
     save_summary(totals, rate, output_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     print(f"\nSaved summary to {output_path}")
 
     non_payments = df[df['Transaction type'] != 'Payment']

@@ -11,6 +11,10 @@ from tracker import (
     compute_roi_by_month,
 )
 
+@st.cache_data(ttl=3600)
+def cached_rate():
+    return get_rate()
+
 from neonui import apply_theme, hide_streamlit_defaults
 apply_theme("midnight")
 hide_streamlit_defaults()
@@ -41,11 +45,32 @@ uploaded = st.file_uploader("Upload your transaction_report.csv", type="csv")
 if not uploaded:
     st.info("👆 Upload your Upwork transaction_report.csv to see your dashboard.")
 else:
-    df = pd.read_csv(uploaded)
-    df['Date'] = pd.to_datetime(df['Date'])
+    try:
+        df = load_csv(uploaded)
+    except ValueError as e:
+        st.error(str(e))
+        st.stop()
+
+    odd = unknown_types(df)
+    if odd:
+        st.warning("Not counted (unrecognized transaction types): " + ", ".join(odd))
+
+    years = sorted(int(y) for y in df['Date'].dt.year.unique())[::-1]
+    year = st.sidebar.selectbox("Tax year", ["All"] + years)
+    if year != "All":
+        df = df[df['Date'].dt.year == year]
+    elif len(years) > 1:
+        st.sidebar.warning("Tax estimates assume one calendar year. Pick a year.")
+
+    try:
+        rate = cached_rate()
+    except RuntimeError:
+        st.warning("Couldn't fetch the live exchange rate. Enter one manually.")
+        rate = st.number_input("USD → IDR", min_value=1.0, step=50.0, value=None)
+        if rate is None:
+            st.stop()
 
     totals = compute_totals(df)
-    rate = get_rate()
     gross_idr = totals['gross'] * rate
     schemes = compare_tax_schemes(gross_idr)
 
@@ -84,6 +109,7 @@ else:
     col1.metric("UMKM 0.5%", f"Rp {schemes['umkm']:,.0f}")
     col2.metric("NPPN", f"Rp {schemes['nppn']:,.0f}")
     col3.metric("Cheaper", schemes['cheaper'].upper())
+    st.caption("Estimate only, not tax advice. NPPN depends on your profession and PTKP on your status. Check with a konsultan pajak.")
 
     st.divider()
 
@@ -104,6 +130,7 @@ else:
     roi['Earned'] = roi['Earned'].apply(lambda x: f"${x:.2f}")
     roi['Net'] = roi['Net'].apply(lambda x: f"${x:.2f}")
     roi['ROI'] = roi['ROI'].apply(lambda x: f"{x:.2f}")
+    roi['ROI'] = roi['ROI'].apply(lambda x: "–" if pd.isna(x) else f"{x:.2f}")
     st.dataframe(roi, width='stretch', hide_index=True)
 
     st.divider()
